@@ -11,6 +11,9 @@ dependencies:
   - pip
   - pip:
     - pybids==0.16.1
-    - neuropythy==0.12.12
-    - pimms==0.3.23
+    # neuropythy 0.13.0 (upstream dev/v0.13) + fix: float32 volume maps (benson14
+    # angle/eccen/sigma were truncated to whole numbers in the uint8 brain.mgz).
+    # Pinned to the commit; tarball because this build stage has no git.
+    - neuropythy @ https://github.com/dlinhardt/neuropythy/archive/8983c45dbb0aa92711c62b08f573f471ec3c90db.tar.gz
+    - pimms==0.3.25
 prefix: /opt/conda/envs/scientific

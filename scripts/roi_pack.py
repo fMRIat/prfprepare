@@ -1353,6 +1353,23 @@ def _volume_masks_for_atlas(
 # --------------------------- Neuropythy integration ---------------------------
 
 
+def _benson_volumes_truncated(mri_dir: Path) -> bool:
+    """
+    True if benson14_eccen.mgz holds only whole numbers.
+
+    Unpatched neuropythy writes the volume maps into the uint8 brain.mgz, so angle,
+    eccen and sigma were cut to whole numbers and every value below 1 became 0
+    (prfprepare < 8.2). Such volumes are regenerated; 8.2 installs neuropythy from
+    dlinhardt/neuropythy, which writes real-valued maps as float32.
+    """
+    f = Path(mri_dir) / "benson14_eccen.mgz"
+    if not f.exists():
+        return False
+    d = np.asarray(nib.load(str(f)).dataobj)
+    nz = d[d != 0]
+    return nz.size > 0 and bool(np.all(nz == np.round(nz)))
+
+
 def _run_neuropythy(
     fs_dir: Path | str,
     sub: str,
@@ -1383,17 +1400,26 @@ def _run_neuropythy(
     # Subject-level Benson maps
     subj_benson = fs_dir / subject / "mri" / "benson14_varea.mgz"
     subj_wang_rh = fs_dir / subject / "surf" / "rh.wang15_mplbl.mgz"
-    if not subj_benson.exists() or not subj_wang_rh.exists():
+    truncated = subj_benson.exists() and _benson_volumes_truncated(
+        fs_dir / subject / "mri"
+    )
+    if not subj_benson.exists() or not subj_wang_rh.exists() or truncated:
         LOG = LOG or get_logger(__file__)
+        if truncated:
+            LOG.warn(
+                f"Neuropythy: Benson volumes of {subject} hold only whole numbers "
+                "(written by prfprepare < 8.2 into the uint8 brain.mgz). Regenerating."
+            )
         LOG.debug(f"Neuropythy: generating Benson maps for {subject}...")
+        cwd_prev = Path.cwd()
         try:
-            cwd_prev = Path.cwd()
             atlas = _atlas_command()
             os.chdir(fs_dir)
             atlas.main(subject, "-v", "-S")
-            os.chdir(cwd_prev)
         except Exception as e:
             raise RuntimeError(f"Neuropythy failed for {subject}: {e}") from e
+        finally:
+            os.chdir(cwd_prev)
 
     # Custom annot projection fsaverage -> subject
     if custom_annots:
