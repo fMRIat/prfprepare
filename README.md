@@ -3,8 +3,8 @@
 This repo is designed for a seamless experience of pRF mapping and is closing the gap between preprocessing (using e.g. fmriprep) and the pRF analysis (using github.com/vistalab/PRFmodel).
 
 #### INSTALL
-You can pull the latest docker: `docker pull davidlinhardt/prfprepare:1.4.0`
-Or as singularity image:        `singularity build prfprepare_1.4.0.sif docker://davidlinhardt/prfprepare:1.4.0`
+You can pull the latest docker: `docker pull davidlinhardt/prfprepare:8.2`
+Or as singularity image:        `singularity build prfprepare_8.2.sif docker://davidlinhardt/prfprepare:8.2`
 
 #### WORKFLOW
 The docker is built up in three stages:
