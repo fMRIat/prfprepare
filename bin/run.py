@@ -2,7 +2,6 @@
 
 import argparse
 import collections
-import hashlib
 import importlib
 import json
 import os
@@ -631,30 +630,6 @@ class _MaskRunner:
             self.ex = None
 
 
-def _stim_signature(stim) -> str:
-    """Digest of everything an aperture is built from, to tell whether two
-    sessions' stimuli for a task would produce the same aperture file."""
-    h = hashlib.sha1()
-    frames = getattr(stim, "frames", None)
-    for v in (
-        getattr(frames, "images", None),
-        getattr(stim, "seq", None),
-        getattr(stim, "tr", None),
-        getattr(stim, "seqtiming", None),
-        getattr(stim, "prescan", None),
-        getattr(stim, "numImages", None),
-        getattr(stim, "aperture_nii", None),
-        getattr(stim, "task", None),
-    ):
-        if isinstance(v, np.ndarray):
-            h.update(repr((v.dtype.str, v.shape)).encode())
-            h.update(np.ascontiguousarray(v).tobytes())
-        else:
-            h.update(repr(v).encode())
-        h.update(b"|")
-    return h.hexdigest()
-
-
 def _update_standard_config(in_config: dict, scripts_dir: str) -> dict:
     """Update the input config with values from the default config file.
 
@@ -914,8 +889,8 @@ def process_subject_session(config: dict, in_root: Path):
     masked_bold_path = nii_to_surfNii_mod.masked_bold_path
     roi_pack_mod = _import_any(["roi_pack", "scripts.roi_pack"])
     prepare_roi_pack = roi_pack_mod.prepare_roi_pack
-    generate_aperture_nii = _import_any(["stim_as_nii", "scripts.stim_as_nii"])
-    generate_aperture_nii = generate_aperture_nii.generate_aperture_nii
+    ApertureWriter = _import_any(["stim_as_nii", "scripts.stim_as_nii"]).ApertureWriter
+    resolve_et_options = _import_any(["gaze", "scripts.gaze"]).resolve_options
     resolve_stim_source = _import_any(["stim_loader", "scripts.stim_loader"])
     resolve_stim_source = resolve_stim_source.resolve_stim_source
     get_logger = _import_any(
@@ -935,7 +910,7 @@ def process_subject_session(config: dict, in_root: Path):
         f"write_events={write_events_mod.__name__}, "
         f"apply_masks_to_run={apply_masks_to_run.__module__}, "
         f"prepare_roi_pack={roi_pack_mod.__name__}, "
-        f"generate_aperture_nii={generate_aperture_nii.__module__}, "
+        f"ApertureWriter={ApertureWriter.__module__}, "
         f"resolve_stim_source={resolve_stim_source.__module__}"
     )
 
@@ -966,10 +941,22 @@ def process_subject_session(config: dict, in_root: Path):
     continue_on_error = bool(config.get("continue_on_error", True))
     use_numImages = bool(config.get("use_numImages", False))
     output_all_frames = bool(cconfig.get("output_all_frames", False))
-    ctx["flip_ud"] = bool(cconfig.get("flip_ud", False))
-    ctx["flip_lr"] = bool(cconfig.get("flip_lr", False))
-    ctx["etcorr"] = bool(config.get("etcorrection", False))
     ctx["force"] = bool(config.get("force", False))
+
+    # eyetracker correction
+    et_options = None
+    if bool(config.get("etcorrection", False)):
+        et_options = resolve_et_options(config.get("etcorrection_options"))
+        if average_runs:
+            raise ValueError(
+                "etcorrection and average_runs exclude each other: every run has its "
+                "own corrected stimulus, so there is none for the averaged BOLD. "
+                "Fit the runs separately or concatenated."
+            )
+        # Part of the config an analysis folder stands for, so that corrected and
+        # uncorrected apertures never share one. Only added when switched on:
+        # the folders of existing analyses keep matching their options.json.
+        cconfig["etcorrection"] = et_options
 
     # check for the analysis_spaces
     if analysis_space not in ("fsnative", "fsaverage", "volume"):
@@ -1111,8 +1098,77 @@ def process_subject_session(config: dict, in_root: Path):
             )
 
     runner = _MaskRunner(_resolve_n_jobs(config.get("n_jobs", 1)), _job_done)
-    # apertures already built in this process (with force)
-    apertures_made = set()
+    apertures = ApertureWriter(
+        out_base=out_base,
+        bids_root=bids_dir,
+        et_options=et_options,
+        use_numImages=use_numImages,
+        output_all_frames=output_all_frames,
+        flip_ud=bool(cconfig.get("flip_ud", False)),
+        flip_lr=bool(cconfig.get("flip_lr", False)),
+        force=ctx["force"],
+        log=LOG,
+    )
+
+    def _stimuli_of(sub, ses, task, runs):
+        """The stimulus of every run of a task, its aperture written.
+
+        Returns {run: {"stim", "stim_name", "timepoints", "frame_tr", "path"}}
+        without the runs that failed. One stimulus is in memory at a time.
+        """
+        infos = {}
+
+        def add(run, source_run):
+            stim = resolve_stim_source(
+                ctx=ctx,
+                bids_root=bids_dir,
+                run=source_run,
+                force_params=_config2list(config.get("force_params", None)),
+            )
+            if stim is None:
+                return False
+            t0 = time.perf_counter()
+            ap = apertures.for_run(stim, sub, ses, task, run)
+            LOG.debug(
+                f"Aperture of run {run} ready (stimulus kind={stim.kind}): {ap.path} "
+                f"(T={ap.timepoints}, frame={ap.frame_tr:g}s) in {time.perf_counter()-t0:.2f}s"
+            )
+            infos[run] = {
+                "stim": types.SimpleNamespace(tr=stim.tr, start_scan=stim.start_scan),
+                "stim_name": ap.path.name,
+                "timepoints": ap.timepoints,
+                # the scan TR, or with output_all_frames the stimulus' frame time
+                "frame_tr": ap.frame_tr,
+                "path": ap.path,
+            }
+            return True
+
+        def attempt(run, source_run):
+            try:
+                return add(run, source_run)
+            except Exception as e:
+                LOG.error(
+                    f"Skipping run-{run} of task-{task} for sub-{sub} ses-{ses or 'NA'}: {e}"
+                )
+                if not continue_on_error:
+                    raise
+                return True  # reported already
+
+        without = [run for run in runs if not attempt(run, run)]
+        if without and infos:
+            source_run = next(iter(infos))
+            LOG.warn(
+                f"No stimulus found for run(s) {without} of task-{task}, sub-{sub} "
+                f"ses-{ses or 'NA'}; using the one of run-{source_run}"
+            )
+            for run in without:
+                attempt(run, source_run)
+        elif without:
+            msg = f"Skipping task-{task} for sub-{sub} ses-{ses or 'NA'}: no stimulus/params found"
+            LOG.error(msg)
+            if not continue_on_error:
+                raise FileNotFoundError(msg)
+        return infos
 
     t_start = time.perf_counter()
     try:
@@ -1184,71 +1240,17 @@ def process_subject_session(config: dict, in_root: Path):
                                 f"We did not find given run {missing} for subject {sub} in BIDS dir!"
                             )
 
-                    try:
-                        LOG.debug("Resolving stimulus and parameters…")
-                        # Resolve stimulus+params once
-                        t0 = time.perf_counter()
-                        stim = resolve_stim_source(
-                            ctx=ctx,
-                            bids_root=bids_dir,
-                            run=runs[0],
-                            force_params=_config2list(config.get("force_params", None)),
-                        )
-                        if stim is None:
-                            raise Warning("No stimulus/params for this run; skipping.")
-                        LOG.debug(
-                            f"Stimulus resolved (kind={getattr(stim, 'kind', 'n/a')}, n_frames={getattr(stim, 'n_frames', 'n/a')}) in {time.perf_counter()-t0:.2f}s"
-                        )
-                    except Exception as e:
-                        LOG.error(
-                            f"Skipping task-{task} for sub-{sub} ses-{ses or 'NA'}: {e}"
-                        )
-                        if continue_on_error:
-                            # clean up inner-scope ctx keys before skipping the task
-                            ctx.pop("func_out", None)
-                            ctx.pop("stim_out", None)
-                            continue
-                        raise
-
                     # Output dirs
                     ctx["func_out"] = out_base / f"sub-{sub}" / f"ses-{ses}" / "func"
-                    ctx["stim_out"] = out_base / f"sub-{sub}" / "stimuli"
                     bold_base_dir = in_dir / f"sub-{sub}" / f"ses-{ses}" / "func"
-                    for d in (ctx["func_out"], ctx["stim_out"]):
-                        d.mkdir(parents=True, exist_ok=True)
+                    ctx["func_out"].mkdir(parents=True, exist_ok=True)
 
-                    # compute the aperture for the given task
-                    LOG.debug("Generating aperture NIfTI…")
-                    t0 = time.perf_counter()
-                    # The aperture file is per subject and task, shared by all
-                    # sessions. With force, build it once per distinct stimulus
-                    # instead of rewriting the same file for every session.
-                    ap_key = (ctx["stim_out"], _stim_signature(stim))
-                    aperture_name, timepoints = generate_aperture_nii(
-                        {**ctx, "force": ctx["force"] and ap_key not in apertures_made},
-                        stim,
-                        use_numImages,
-                        output_all_frames,
-                    )
-                    apertures_made.add(ap_key)
-                    # Seconds per aperture frame: the scan TR, or with
-                    # output_all_frames the stimulus' own frame time, which
-                    # stim_as_nii writes to pixdim[4] (header only, cheap).
-                    frame_tr = float(stim.tr)
-                    if output_all_frames:
-                        try:
-                            zoom_t = float(
-                                nib.load(str(aperture_name)).header.get_zooms()[3]
-                            )
-                            if np.isfinite(zoom_t) and zoom_t > 0:
-                                frame_tr = zoom_t
-                        except Exception as e:
-                            LOG.warn(
-                                f"Could not read frame time from {aperture_name} ({e}); using TR {frame_tr}s"
-                            )
-                    LOG.debug(
-                        f"Aperture ready: {aperture_name} (T={timepoints}, frame={frame_tr:g}s) in {time.perf_counter()-t0:.2f}s"
-                    )
+                    # resolve the stimulus of each run and write its aperture
+                    LOG.debug("Resolving stimuli and generating apertures…")
+                    stimuli = _stimuli_of(sub, ses, task, runs)
+                    if not stimuli:
+                        ctx.pop("func_out", None)
+                        continue
 
                     # Prepare phase. Everything that writes shared files (events,
                     # the subject's ROI pack and its meta JSON) runs here, in order,
@@ -1256,12 +1258,6 @@ def process_subject_session(config: dict, in_root: Path):
                     # queued as jobs and run after all subjects are prepared.
                     task_ctx = dict(ctx)
                     common = {
-                        "stim": types.SimpleNamespace(
-                            tr=stim.tr, start_scan=getattr(stim, "start_scan", 0.0)
-                        ),
-                        "stim_name": aperture_name.name,
-                        "timepoints": timepoints,
-                        "frame_tr": frame_tr,
                         "output_only_average": output_only_average,
                         "continue_on_error": continue_on_error,
                         "pack_args": pack_args,
@@ -1269,10 +1265,21 @@ def process_subject_session(config: dict, in_root: Path):
                     # volume runs, both hemis in one job so the NIfTI is read once
                     volume_items = {run: [] for run in runs}
 
+                    do_average = average_runs and len(runs) >= 2
+                    if do_average and len({i["path"] for i in stimuli.values()}) > 1:
+                        LOG.error(
+                            f"Not averaging task-{task} for sub-{sub} ses-{ses or 'NA'}: "
+                            "its runs were shown different stimuli"
+                        )
+                        if not continue_on_error:
+                            raise ValueError("Runs with different stimuli cannot be averaged")
+                        do_average = False
+                    # an average is only made of runs with the same stimulus
+                    avg_common = {**common, **next(iter(stimuli.values()))}
+
                     for hemi in hemis:
                         hctx = {**task_ctx, "hemi": hemi}
 
-                        do_average = average_runs and len(runs) >= 2
                         avg_ctx = {**hctx, "run": "".join(runs) + "avg"}
                         avg_done = (
                             do_average
@@ -1281,6 +1288,8 @@ def process_subject_session(config: dict, in_root: Path):
                         )
                         items = []
                         for run in runs:
+                            if run not in stimuli:
+                                continue  # reported when its stimulus failed
                             rctx = {**hctx, "run": run}
                             LOG.info(
                                 f"Subject {sub} | Session {ses or 'NA'} | Task {task} | Run {run} | Hemi {hemi.upper() or 'NA'}"
@@ -1307,11 +1316,11 @@ def process_subject_session(config: dict, in_root: Path):
                                 LOG.debug("Writing events.tsv…")
                                 _ = write_events(
                                     ctx=rctx,
-                                    stim=stim,
-                                    stim_name=aperture_name.name,
-                                    timepoints=timepoints,
+                                    stim=stimuli[run]["stim"],
+                                    stim_name=stimuli[run]["stim_name"],
+                                    timepoints=stimuli[run]["timepoints"],
                                     output_only_average=output_only_average,
-                                    frame_tr=frame_tr,
+                                    frame_tr=stimuli[run]["frame_tr"],
                                 )
 
                                 # Prepare/load ROI pack for this specific run/grid
@@ -1361,11 +1370,11 @@ def process_subject_session(config: dict, in_root: Path):
                                 try:
                                     _ = write_events(
                                         ctx=avg_ctx,
-                                        stim=stim,
-                                        stim_name=aperture_name.name,
-                                        timepoints=timepoints,
+                                        stim=avg_common["stim"],
+                                        stim_name=avg_common["stim_name"],
+                                        timepoints=avg_common["timepoints"],
                                         output_only_average=False,
-                                        frame_tr=frame_tr,
+                                        frame_tr=avg_common["frame_tr"],
                                     )
                                     # Averaging needs all runs on one grid, so the
                                     # first run stands in for the average (header
@@ -1392,32 +1401,36 @@ def process_subject_session(config: dict, in_root: Path):
                                     if not continue_on_error:
                                         raise
                             jobs.append(
-                                {"common": common, "items": items, "avg_ctx": avg_ctx}
+                                {"common": avg_common, "items": items, "avg_ctx": avg_ctx}
                             )
                             continue
 
                         for it in items:
                             if it["done"]:
                                 continue
+                            run = it["ctx"]["run"]
                             if analysis_space == "volume":
-                                volume_items[it["ctx"]["run"]].append(it)
+                                volume_items[run].append(it)
                             else:
                                 jobs.append(
-                                    {"common": common, "items": [it], "avg_ctx": None}
+                                    {
+                                        "common": {**common, **stimuli[run]},
+                                        "items": [it],
+                                        "avg_ctx": None,
+                                    }
                                 )
 
                     for run in runs:
                         if volume_items[run]:
                             jobs.append(
                                 {
-                                    "common": common,
+                                    "common": {**common, **stimuli[run]},
                                     "items": volume_items[run],
                                     "avg_ctx": None,
                                 }
                             )
                     ctx.pop("task", None)
                     ctx.pop("func_out", None)
-                    ctx.pop("stim_out", None)
                 ctx.pop("ses", None)
             if jobs:
                 LOG.info(

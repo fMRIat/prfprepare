@@ -5,6 +5,6 @@
 
 ME=davidlinhardt
 GEAR=prfprepare
-VERSION=8.2
+VERSION=9.0
 docker build --platform linux/x86_64 --tag $ME/$GEAR:$VERSION .
 

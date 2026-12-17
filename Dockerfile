@@ -134,6 +134,7 @@ COPY bin/run \
 	scripts/nii_to_surfNii.py \
 	scripts/link_stimuli.py    \
 	scripts/stim_loader.py    \
+	scripts/gaze.py    \
 	scripts/roi_pack.py    \
 	scripts/prfprepare_logging.py    \
 	scripts/roipack/roipack.py    \
@@ -148,6 +149,7 @@ RUN chmod +x \
 	${SCRIPTS_DIR}/nii_to_surfNii.py \
 	${SCRIPTS_DIR}/link_stimuli.py \
 	${SCRIPTS_DIR}/stim_loader.py \
+	${SCRIPTS_DIR}/gaze.py \
 	${SCRIPTS_DIR}/roi_pack.py \
 	${SCRIPTS_DIR}/prfprepare_logging.py \
 	${SCRIPTS_DIR}/roipack.py \

@@ -7,6 +7,22 @@ import h5py
 import nibabel as nib
 import numpy as np
 
+# The frames read last, per file. Every run looks up its own stimulus, but the
+# runs of a study mostly share one, which can take several GB and minutes to read.
+_LAST_READ = {}
+
+
+def _read_once(path, read):
+    """read(path), or its result from last time if it is the same file."""
+    path = Path(path).resolve()
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    if key not in _LAST_READ:
+        _LAST_READ.clear()  # free the previous one first
+        _LAST_READ[key] = read(path)
+    return _LAST_READ[key]
+
+
 # --------------------------- public classes ----------------------------
 
 
@@ -64,6 +80,15 @@ class StimSpec(object):
         self.meta = meta or {}
 
 
+class _Images:
+    """Stimulus images of a file, shared by the runs that use it."""
+
+    def __init__(self, array, seq=None):
+        self.array = array
+        self.seq = seq
+        self.digest = None  # filled in by stim_as_nii
+
+
 class H5Frames:
     def __init__(self, h5_path, key="stimulus"):
         """
@@ -78,12 +103,19 @@ class H5Frames:
         """
         self.h5_path = Path(h5_path)
         self.key = key
-        with h5py.File(str(self.h5_path), "r") as f:
-            if self.key not in f:
-                raise KeyError(f"Dataset '{self.key}' not found in {self.h5_path}")
-            self._shape = tuple(f[f"{self.key}/images"].shape)
-            self._images = np.array(f[f"{self.key}/images"])
-            self._seq = np.array(f[f"{self.key}/seq"])
+
+        def read(p):
+            with h5py.File(str(p), "r") as f:
+                if self.key not in f:
+                    raise KeyError(f"Dataset '{self.key}' not found in {p}")
+                return _Images(
+                    np.array(f[f"{self.key}/images"]), np.array(f[f"{self.key}/seq"])
+                )
+
+        self.source = _read_once(self.h5_path, read)
+        self._images = self.source.array
+        self._shape = tuple(self._images.shape)
+        self._seq = self.source.seq
 
     def __len__(self):
         """
@@ -136,11 +168,19 @@ class MatFrames(object):
         mat_path : str or Path
             Path to the .mat file.
         """
-        from scipy.io import loadmat  # lazy import
-
         loadMatrix_path = (
             Path(bids_root) / "sourcedata" / "stimuli" / Path(params["loadMatrix"]).name
         )
+
+        self.source = _read_once(loadMatrix_path, self._read)
+        self._images = self.source.array
+        self._shape = tuple(self._images.shape)
+
+        self._seq = np.array(params.get("seq", [])) - 1  # MATLAB to Python indexing
+
+    @staticmethod
+    def _read(loadMatrix_path):
+        from scipy.io import loadmat  # lazy import
 
         im = loadmat(loadMatrix_path, simplify_cells=True)
         arr = None
@@ -161,10 +201,7 @@ class MatFrames(object):
 
         if arr is None or arr.size == 0:
             raise KeyError("Could not locate stimulus images in %s" % loadMatrix_path)
-        self._images = arr
-        self._shape = tuple(arr.shape)
-
-        self._seq = np.array(params.get("seq", [])) - 1  # MATLAB to Python indexing
+        return _Images(arr)
 
     def __len__(self):
         """

@@ -39,7 +39,8 @@ def write_events(
     timepoints : int
         Number of timepoints in the run.
     stim_name : str
-        Name of the stimulus file for the events.
+        Name of the stimulus file for the events: the run's own aperture if it
+        has one, else the standard one of the analysis (see stim_as_nii).
     output_only_average : bool
         If True, skip creating events file.
     frame_tr : float, optional
@@ -71,8 +72,13 @@ def write_events(
     events_path = out_dir / f"sub-{sub}_ses-{ses}_task-{task}_run-{run}_events.tsv"
 
     if events_path.exists() and not force:
-        LOG.debug(f"Events already exist, skipping: {events_path}")
-        return events_path
+        # a run can get its own stimulus later, e.g. once its gaze file is there
+        with open(events_path) as f:
+            named = f.read().split("\n", 2)[1:2]
+        if named and f"\t{stim_name}\t" in named[0]:
+            LOG.debug(f"Events already exist, skipping: {events_path}")
+            return events_path
+        LOG.info(f"Events name another stimulus, rewriting: {events_path}")
 
     tr = float(frame_tr) if frame_tr else float(getattr(stim, "tr"))
 
@@ -83,48 +89,3 @@ def write_events(
     LOG.debug(f"Wrote events.tsv: {events_path} (T={timepoints}, TR={tr})")
     return events_path
 
-
-""" old stuff, eyetracker correction currently not implemented
-                # create events.tsv for ET corr
-                if etcorr:
-                    if average and len(runs) > 1:
-                        die("We can not do eyetracker correction on averaged runs!")
-
-                    outPET = outP.replace("/sub-", "_ET/sub-")
-                    if path.isdir(outPET):
-                        newTSV = path.join(
-                            outPET,
-                            f"ses-{ses}",
-                            "func",
-                            f"sub-{sub}_ses-{ses}_task-{task}_run-{run}_events.tsv",
-                        )
-
-                        stimNameET = path.join(
-                            outPET,
-                            "stimuli",
-                            f"sub-{sub}_ses-{ses}_task-{task}_run-{run}_apertures.nii.gz",
-                        )
-
-                        if not path.isfile(newTSV) or force:
-                            if not path.isfile(stimNameET):
-                                print(f"did not find {stimNameET}!")
-                                continue
-
-                            nii = nib.load(stimNameET)
-                            TR = nii.header["pixdim"][4]
-                            nT = nii.shape[3]
-
-                            # fill the events file
-                            with open(newTSV, "w") as file:
-                                file.writelines(
-                                    "onset\tduration\tstim_file\tstim_file_index\n"
-                                )
-
-                                for i in range(nT):
-                                    file.write(
-                                        f'{i*TR:.3f}\t{TR:.3f}\t{stimNameET.split("/")[-1]}\t{i+1}\n'
-                                    )
-
-                    else:
-                        print("No eyetracker analysis-XX folder found!")
-"""

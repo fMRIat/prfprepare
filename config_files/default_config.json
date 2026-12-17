@@ -3,6 +3,7 @@
     "sessions": "all",
     "tasks": "all",
     "etcorrection": false,
+    "etcorrection_options": {},
     "force": false,
     "custom_output_name": "",
     "fmriprep_legacy_layout": false,
